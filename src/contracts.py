@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Literal, Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import field_validator, BaseModel, ConfigDict, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -38,6 +38,7 @@ class ExtractionStatus(StrEnum):
 class InquiryIntent(StrEnum):
     LEASING = "LEASING"
     POLICY_QUESTION = "POLICY_QUESTION"
+    POLICY_ONLY = "POLICY_ONLY"
     OTHER = "OTHER"
     UNCLEAR = "UNCLEAR"
 
@@ -46,6 +47,8 @@ class PropertyStatus(StrEnum):
     ACTIVE = "ACTIVE"
     INACTIVE = "INACTIVE"
     LEASED = "LEASED"
+    SOLD = "SOLD"
+    LOCKED = "LOCKED"
     MAINTENANCE = "MAINTENANCE"
 
 
@@ -117,6 +120,7 @@ class ApprovalTriggerCode(StrEnum):
     AUTHORITY_NOT_CONFIGURED = "AUTHORITY_NOT_CONFIGURED"
     SPECIAL_TERMS = "SPECIAL_TERMS"
     DISCOUNT_RULE_NOT_FOUND = "DISCOUNT_RULE_NOT_FOUND"
+    KEY_ACCOUNT = "KEY_ACCOUNT"
 
 
 class ErrorCode(StrEnum):
@@ -141,12 +145,30 @@ class FieldEvidence(ContractModel):
     inferred: bool = False
 
 
+class CustomerContactInput(ContractModel):
+    company_name: str = Field(min_length=1)
+    contact_name: str | None = None
+    phone: str | None = None
+    whatsapp: str | None = None
+    email: str | None = None
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def strip_contact_value(cls, value):
+        return (value.strip() or None) if isinstance(value, str) else value
+
+
+
 class CustomerRecord(ContractModel):
     customer_id: str
+    display_name: str | None = None
     company_name: str | None = None
     industry: str | None = None
     contact_name: str | None = None
     contact_channel: str | None = None
+    phone: str | None = None
+    whatsapp: str | None = None
+    email: str | None = None
     notes: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -163,7 +185,42 @@ class InquiryRecord(ContractModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class LeaseTermKind(StrEnum):
+    EXACT = "EXACT"
+    MINIMUM = "MINIMUM"
+    MAXIMUM = "MAXIMUM"
+    APPROXIMATE = "APPROXIMATE"
+
+
+class BudgetKind(StrEnum):
+    TARGET = "TARGET"
+    UPPER_LIMIT = "UPPER_LIMIT"
+    APPROXIMATE = "APPROXIMATE"
+
+
+class RequirementSegment(ContractModel):
+    topic: str
+    source_text: str = Field(min_length=1)
+    interpretation: str = Field(min_length=1)
+
+
+class InferredRange(ContractModel):
+    field: str
+    lower: Decimal = Field(gt=0)
+    upper: Decimal = Field(gt=0)
+    source_text: str = Field(min_length=1)
+    reasoning: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def ordered_range(self):
+        if self.lower > self.upper:
+            raise ValueError("Range lower exceeds upper")
+        return self
+
+
 class RequirementProfile(ContractModel):
+    semantic_segments: list[RequirementSegment] = Field(default_factory=list)
+    inferred_ranges: list[InferredRange] = Field(default_factory=list)
     inquiry_id: str
     intent: InquiryIntent = InquiryIntent.UNCLEAR
     industry: str | None = None
@@ -180,6 +237,13 @@ class RequirementProfile(ContractModel):
     preferred_features: list[str] = Field(default_factory=list)
     location_preference: str | None = None
     benefit_preferences: list[str] = Field(default_factory=list)
+    area_is_approximate: bool = False
+    budget_kind: BudgetKind = BudgetKind.TARGET
+    lease_term_kind: LeaseTermKind = LeaseTermKind.EXACT
+    lease_term_confirmed: bool = False
+    commercial_details: list[str] = Field(default_factory=list)
+    required_commercial_details: list[str] = Field(default_factory=list)
+    commercial_confirmed: bool = False
     missing_fields: list[str] = Field(default_factory=list)
     inferred_fields: list[str] = Field(default_factory=list)
     field_evidence: list[FieldEvidence] = Field(default_factory=list)
@@ -259,6 +323,16 @@ class LeaseDiscountRule(ContractModel):
 
 
 class PricingRuleSet(ContractModel):
+    customer_response_required: bool = False
+    separate_exception_review: bool = False
+    demo_other_costs_unavailable: bool = False
+    demo_other_costs_zero: bool = False
+    quote_ai_on_request: bool = False
+    quote_confirm_before_audit: bool = False
+    provisional_lease_months: int = Field(default=12, ge=1)
+    area_target_tolerance_sqm: Decimal = Field(default=Decimal("50"), gt=0)
+    relaxed_candidate_recall: bool = False
+    key_account_annual_threshold: Decimal | None = Field(default=None, gt=0)
     rule_set_id: str = "D01_DEFAULT"
     version: int = Field(default=1, ge=1)
     lease_discount_rules: list[LeaseDiscountRule] = Field(default_factory=lambda: [
@@ -283,6 +357,17 @@ class BenefitCatalogItem(ContractModel):
     currency: str | None = None
     free: bool = True
     source: str = "D01"
+
+
+class LeasingRuleVersion(ContractModel):
+    rule_version: int = Field(ge=1)
+    strategy: str = Field(min_length=1, max_length=12000)
+    budget_up: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    budget_down: Decimal = Field(ge=0, max_digits=10, decimal_places=2)
+    pricing: PricingRuleSet
+    benefits: list[BenefitCatalogItem]
+    updated_at: datetime = Field(default_factory=utc_now)
+
 
 
 class SelectedBenefit(ContractModel):
@@ -370,6 +455,9 @@ class PricingCalculation(ContractModel):
 
 
 class CandidateRecord(ContractModel):
+    assumed_lease_months: int | None = Field(default=None, ge=1)
+    recall_round: int = Field(default=0, ge=0)
+    recall_notes: list[str] = Field(default_factory=list)
     candidate_id: str
     property: PropertyRecord
     pricing_profile: PropertyPricingProfile
@@ -381,6 +469,7 @@ class CandidateRecord(ContractModel):
     blocking_reasons: list[str] = Field(default_factory=list)
     pricing_preview: PricingCalculation | None = None
     can_create_quote: bool = False
+    recommendation_group: str | None = None
 
 
 class MatchRun(ContractModel):
@@ -389,6 +478,7 @@ class MatchRun(ContractModel):
     requirement_version: int
     inventory_version: int
     budget_flex_amount: Decimal = Decimal("0")
+    rule_version: int = Field(default=1, ge=1)
     status: MatchRunStatus = MatchRunStatus.CURRENT
     candidates: list[CandidateRecord] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
@@ -400,6 +490,7 @@ class CandidateExplanation(ContractModel):
     advantages: list[str] = Field(default_factory=list)
     tradeoffs: list[str] = Field(default_factory=list)
     sales_talking_points: list[str] = Field(default_factory=list)
+    recommended_benefits: list[str] = Field(default_factory=list)
     unknowns: list[str] = Field(default_factory=list)
 
 
@@ -409,17 +500,143 @@ class RecommendationExplanation(ContractModel):
     disclaimer: str = "说明仅基于已提供的房源数据；未知属性不作推断。"
 
 
-class CreateQuoteCommand(ContractModel):
-    inquiry_id: str
+class AdvisorCandidate(ContractModel):
+    assumed_lease_months: int | None = Field(default=None, ge=1)
+    recall_round: int = Field(default=0, ge=0)
+    recall_notes: list[str] = Field(default_factory=list)
+    rent_context: dict[str, Any] = Field(default_factory=dict)
+    allowed_sections: list[str] = Field(default_factory=list)
     candidate_id: str
-    lease_months: int = Field(ge=1)
+    property: PropertyRecord
+    pricing_preview: dict[str, Any] | None = None
+    blocking_reasons: list[str]
+    unknown_attributes: list[str]
+
+
+class AdvisorRequest(ContractModel):
+    customer_budget: dict[str, Any] = Field(default_factory=dict)
+    recall_policy: dict[str, Any] = Field(default_factory=dict)
+    raw_requirement: str
+    requirements: RequirementProfile
+    inventory_version: int
+    rule_version: int
+    strategy: str
+    budget_up: Decimal
+    budget_down: Decimal
+    candidates: list[AdvisorCandidate]
+    facts: dict[str, Any]
+    benefits: list[BenefitCatalogItem]
+
+
+class AdvisorRecommendation(ContractModel):
+    candidate_id: str
+    score: int = Field(ge=0, le=100)
+    rank: int = Field(ge=1)
+    section: str
+    reason: str = Field(min_length=1)
+    advantages: list[str]
+    limitations: list[str]
+    industry_analysis: str
+    required_compromises: list[str]
+    evidence_ids: list[str] = Field(min_length=1)
+    alternative_ids: list[str] = Field(default_factory=list)
+    benefit_ids: list[str] = Field(default_factory=list)
+
+
+class AdvisorDecision(ContractModel):
+    analysis_level: str
+    overall_analysis: str
+    recommendations: list[AdvisorRecommendation]
+    next_question: str | None = None
+
+
+
+class QuoteReviewFinding(ContractModel):
+    item: str = Field(min_length=1)
+    scope: Literal["CAPACITY","RENT","DISCOUNT","BENEFITS","OTHER_COSTS"]
+    status: Literal["PASS", "NEEDS_CONFIRMATION", "RISK"]
+    explanation: str = Field(min_length=1)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class QuoteAIReview(ContractModel):
+    checks: list[QuoteReviewFinding] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    requires_human: bool
+    explanation: str = Field(min_length=1)
+
+class QuoteCustomerResponse(ContractModel):
+    quote_id: str
+    decision: Literal["ACCEPT", "NEGOTIATE", "DECLINE"]
+    proposed_monthly_rent: Decimal | None = Field(default=None,gt=0,max_digits=12,decimal_places=2)
+    effective_discount_rate: Decimal | None = Field(default=None,gt=0,le=1)
+    new_benefits: list[str] = Field(default_factory=list)
+    remarks: str | None = Field(default=None,max_length=2000)
+
+    @field_validator("new_benefits")
+    @classmethod
+    def normalize_new_benefits(cls,values):
+        return list(dict.fromkeys(item.strip() for item in values if item.strip()))
+
+    @model_validator(mode="after")
+    def validate_request(self):
+        if self.proposed_monthly_rent is not None and self.effective_discount_rate is not None:
+            raise ValueError("价格与折扣只能选择一种")
+        changed=self.proposed_monthly_rent is not None or self.effective_discount_rate is not None or bool(self.new_benefits) or bool(self.remarks and self.remarks.strip())
+        if self.decision=="NEGOTIATE" and not changed:
+            raise ValueError("请填写议价金额、折扣或新增权益")
+        if self.decision!="NEGOTIATE" and changed:
+            raise ValueError("只有议价申请才能修改价格或权益")
+        return self
+
+
+class QuoteAdditionalCost(ContractModel):
+    name: str = Field(min_length=1, max_length=80)
+    amount: Decimal | None = Field(default=None,ge=0,max_digits=12,decimal_places=2)
+    period: Literal["MONTHLY","ONE_TIME"] = "MONTHLY"
+    remarks: str | None = Field(default=None,max_length=500)
+
+
+class QuoteDraftTerms(ContractModel):
+    additional_costs: list[QuoteAdditionalCost] = Field(default_factory=list)
+    revised_lease_months: int | None = Field(default=None, ge=1)
+    custom_benefits: list[str] = Field(default_factory=list)
     proposed_monthly_rent: Decimal | None = Field(default=None, gt=0)
+    effective_discount_rate: Decimal | None = Field(default=None, gt=0, le=1)
     selected_benefits: list[SelectedBenefit] = Field(default_factory=list)
     special_terms: list[str] = Field(default_factory=list)
     adjustment_reason: str | None = None
+    valid_until: date | None = None
+    business_notes: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def one_price_input(self):
+        if self.proposed_monthly_rent is not None and self.effective_discount_rate is not None:
+            raise ValueError("拟报价月租和有效折扣只能填写一项")
+        return self
+
+
+class CreateQuoteCommand(QuoteDraftTerms):
+    inquiry_id: str
+    candidate_id: str
+    lease_months: int = Field(ge=1)
+
 
 
 class QuoteSnapshot(ContractModel):
+    quote_number: str | None = None
+    demo_other_costs_unavailable: bool = False
+    demo_other_costs_zero: bool = False
+    raw_requirement: str | None = None
+    additional_costs: list[QuoteAdditionalCost] = Field(default_factory=list)
+    custom_benefits: list[str] = Field(default_factory=list)
+    match_run_id: str | None = None
+    candidate_id: str | None = None
+    customer_id: str | None = None
+    customer: dict[str, Any] | None = None
+    valid_until: date | None = None
+    business_notes: str | None = None
+    supersedes_quote_id: str | None = None
     property_snapshot: dict[str, Any]
     pricing_snapshot: dict[str, Any]
     pricing_rules_snapshot: dict[str, Any]
@@ -464,11 +681,20 @@ class ApprovalDecisionCommand(ContractModel):
 
 
 class InternalQuoteView(ContractModel):
+    customer: dict[str, Any] | None = None
+    property: dict[str, Any] = Field(default_factory=dict)
+    match_run_id: str | None = None
+    property_version: int | None = None
+    rule_version: int | None = None
+    lease_months: int | None = None
+    annual_rent: Decimal | None = None
+    valid_until: date | None = None
+    business_notes: str | None = None
+    special_terms: list[str] = Field(default_factory=list)
+    supersedes_quote_id: str | None = None
     quote_id: str
     status: QuoteStatus
     property_code: str
-    rent_min_monthly: Decimal
-    rent_max_monthly: Decimal
     base_rent_monthly: Decimal
     standard_monthly_rent: Decimal | None = None
     proposed_monthly_rent: Decimal | None = None
@@ -479,6 +705,10 @@ class InternalQuoteView(ContractModel):
 
 
 class CustomerQuoteView(ContractModel):
+    quote_number: str | None = None
+    calculation_details: list[tuple[str, str]] = Field(default_factory=list)
+    valid_until: date | None = None
+    company_name: str | None = None
     quote_id: str
     property_code: str
     building_location: str
@@ -490,11 +720,15 @@ class CustomerQuoteView(ContractModel):
     annual_rent: Decimal | None = None
     total_contract_rent: Decimal | None = None
     selected_benefits: list[SelectedBenefit] = Field(default_factory=list)
-    issued_at: datetime
+    issued_at: datetime | None = None
     # Deliberately excludes reference rent, floor price, authority and approval fields.
 
 
 class WorkflowResult(ContractModel):
+    requirement_completeness: str = "NOT_EXTRACTED"
+    match_status: str = "NOT_RUN"
+    quote_status: str = "NOT_CREATED"
+    next_question: str | None = None
     status: WorkflowStatus
     inquiry: InquiryRecord | None = None
     extraction: RequirementExtractionResult | None = None
@@ -623,3 +857,23 @@ class ApplicationService(Protocol):
         self, quote_id: str, view: QuoteViewType
     ) -> InternalQuoteView | CustomerQuoteView:
         ...
+
+
+class IntakeDuplicateAssessment(ContractModel):
+    customer_id: str
+    same_company: Literal["LIKELY_SAME","UNCERTAIN","DIFFERENT"]
+    confidence: float = Field(ge=0,le=1)
+    demand_similarity: float = Field(ge=0,le=1)
+    reason: str = Field(min_length=1)
+    evidence_fields: list[str] = Field(min_length=1)
+
+
+class IntakeDuplicateReport(ContractModel):
+    assessments: list[IntakeDuplicateAssessment] = Field(min_length=1,max_length=20)
+    summary: str = Field(min_length=1)
+
+
+class IntakeResolutionCommand(ContractModel):
+    review_id: str
+    decision: Literal["SEPARATE","SAME"]
+    customer_id: str | None = None

@@ -57,7 +57,9 @@ def price(profile: c.PropertyPricingProfile, rules: c.PricingRuleSet,
         standard_monthly_rent=standard, proposed_monthly_rent=rent,
         adjustment_amount_monthly=rent - standard if adjusted else Decimal(0),
         annual_rent=rent * 12 if rent is not None else None,
-        total_contract_rent=rent * months if rent is not None else None,
+        total_contract_rent=(rent * months if rent is not None and
+                             (requirement.lease_term_kind == c.LeaseTermKind.EXACT or requirement.lease_term_confirmed)
+                             else None),
         effective_discount_rate=rent / base if rent is not None else None,
         customer_budget_monthly=budget, budget_flex_amount=flex,
         candidate_budget_ceiling=budget + flex if budget is not None else None,

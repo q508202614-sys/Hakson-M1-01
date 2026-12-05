@@ -41,14 +41,16 @@ def test_inquiry_and_approval(intent, budget, expected):
     if expected == "POLICY_RESPONSE":
         assert result.match_run is None
         return
+    if expected == "NEEDS_CONFIRMATION":
+        assert not result.match_run.candidates
+        command = c.CreateQuoteCommand(inquiry_id=result.inquiry.inquiry_id,candidate_id="unavailable",lease_months=36)
+        with pytest.raises(c.ServiceError):
+            create_quote(command,result.match_run,result.extraction.profile,1,rules,[])
+        return
     candidate = result.match_run.candidates[0]
     quote_command = c.CreateQuoteCommand(inquiry_id=result.inquiry.inquiry_id, candidate_id=candidate.candidate_id,
                                          lease_months=36)
     inputs = (quote_command, result.match_run, result.extraction.profile)
-    if expected == "NEEDS_CONFIRMATION":
-        with pytest.raises(c.ServiceError):
-            create_quote(*inputs, 1, rules, [])
-        return
     with pytest.raises(c.ServiceError) as error:
         create_quote(*inputs, 2, rules, [])
     assert error.value.code == "STALE_MATCH_RESULT"

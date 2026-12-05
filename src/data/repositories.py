@@ -46,15 +46,15 @@ def _save_customer(db, customer_id, name, identity, details):
     return customer_id
 
 
-def _add_inquiry(db, inquiry_id, source, raw, *, customer_id=None, batch=None, row=None, created_at=None):
+def _add_inquiry(db, inquiry_id, source, raw, *, customer_id=None, batch=None, row=None, created_at=None, customer_only=False):
     normalized = " ".join(unicodedata.normalize("NFKC", raw).casefold().split())
     if not normalized:
         raise ValueError("Inquiry text is empty")
     digest = hashlib.sha256(normalized.encode()).hexdigest()
     previous = db.execute(
         """SELECT id FROM inquiries WHERE text_hash=? AND duplicate_of IS NULL
-        AND (customer_id IS ? OR customer_id IS NULL OR ? IS NULL)
-        ORDER BY rowid LIMIT 1""", (digest, customer_id, customer_id)
+        AND (customer_id IS ? OR (?=0 AND (customer_id IS NULL OR ? IS NULL)))
+        ORDER BY rowid LIMIT 1""", (digest, customer_id, int(customer_only), customer_id)
     ).fetchone()
     db.execute(
         """INSERT INTO inquiries VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -365,6 +365,7 @@ class SQLiteMatchRepository(MatchRepository):
                        (saved.run_id, saved.inquiry_id, saved.requirement_version, saved.inventory_version,
                         str(saved.budget_flex_amount), saved.status))
             db.execute("INSERT INTO match_metadata VALUES (?,?)", (saved.run_id, saved.created_at.isoformat()))
+            db.execute("INSERT INTO match_rule_versions VALUES (?,?)", (saved.run_id, saved.rule_version))
             for candidate in saved.candidates:
                 key = candidate.property.property_id
                 row = db.execute(_PROPERTY_SELECT + _PROPERTY_KEY, (key, key)).fetchone()
@@ -407,7 +408,8 @@ class SQLiteQuoteRepository(QuoteRepository):
             row = db.execute(_QUOTE_SELECT, (quote.quote_id,)).fetchone()
             immutable = quote.model_dump(mode="json", exclude={"status", "issued_at"})
             if row:
-                if json.loads(row["snapshot"]) != immutable:
+                saved_snapshot = _quote_record(row).model_dump(mode="json", exclude={"status", "issued_at"})
+                if saved_snapshot != immutable:
                     raise ValueError("Quote snapshot and calculation are immutable")
                 if row["issued_at"] is not None and quote.issued_at != _quote_record(row).issued_at:
                     raise ValueError("Quote issuance time is immutable once recorded")
@@ -559,17 +561,18 @@ def load_inventory(database):
     return version, inventory, rules
 
 
-def latest_match(database, inquiry_id):
+def latest_match(database, inquiry_id, *, run_id=None):
     from ..contracts import CandidateRecord
 
     with closing(_connect(database)) as db:
         db.execute("BEGIN")
         row = db.execute("""
-            SELECT r.*, m.created_at, req.current_version
+            SELECT r.*, m.created_at, req.current_version, COALESCE(v.rule_version,1) AS rule_version
             FROM match_runs r JOIN match_metadata m ON m.id=r.id
+            LEFT JOIN match_rule_versions v ON v.run_id=r.id
             JOIN (SELECT MAX(version) AS current_version FROM requirements WHERE inquiry_id=?) req
-            WHERE r.inquiry_id=? ORDER BY r.rowid DESC LIMIT 1
-        """, (inquiry_id, inquiry_id)).fetchone()
+            WHERE r.inquiry_id=? AND (? IS NULL OR r.id=?) ORDER BY r.rowid DESC LIMIT 1
+        """, (inquiry_id, inquiry_id, run_id, run_id)).fetchone()
         if row is None:
             return None
         candidates = db.execute("SELECT payload FROM match_candidates WHERE run_id=? ORDER BY rowid",
@@ -577,6 +580,7 @@ def latest_match(database, inquiry_id):
         return MatchRun(
             run_id=row["id"], inquiry_id=inquiry_id, inventory_version=row["inventory_version"],
             requirement_version=row["requirement_version"], budget_flex_amount=row["budget_flex_amount"],
+            rule_version=row["rule_version"],
             status=row["status"] if row["requirement_version"] == row["current_version"] else MatchRunStatus.STALE,
             created_at=row["created_at"],
             candidates=[CandidateRecord.model_validate_json(item["payload"]) for item in candidates],
@@ -585,11 +589,11 @@ def latest_match(database, inquiry_id):
 def approval_rows(database, status=None):
     with closing(_connect(database)) as db:
         rows = db.execute("""
-            SELECT a.payload, q.snapshot, c.name AS customer_name FROM approvals a
+            SELECT a.payload, q.snapshot, q.status AS quote_status, c.name AS customer_name FROM approvals a
             JOIN quotes q ON q.id=a.quote_id JOIN inquiries i ON i.id=q.inquiry_id
             LEFT JOIN customers c ON c.id=i.customer_id
-            WHERE (? IS NULL OR a.status=?) ORDER BY a.rowid DESC
-        """, (status, status)).fetchall()
+            WHERE (? IS NULL OR a.status=?) AND (q.status <> 'VOID' OR ? IS NULL) ORDER BY a.rowid DESC
+        """, (status, status, status)).fetchall()
     result = []
     for row in rows:
         record = json.loads(row["payload"])
@@ -597,36 +601,71 @@ def approval_rows(database, status=None):
         calculation = quote["pricing"]
         record.update(
             property_code=quote["snapshot"]["property_snapshot"]["property_code"],
-            customer_name=row["customer_name"],
+            customer_name=(quote["snapshot"].get("customer") or {}).get("company_name") or row["customer_name"],
+            lease_months=calculation["lease_months"],
+            effective_discount_rate=calculation["effective_discount_rate"],
+            selected_benefits=[item["benefit_id"] for item in quote["selected_benefits"]],
+            special_terms=quote["snapshot"]["pricing_snapshot"].get("special_terms", []),
+            business_notes=quote["snapshot"].get("business_notes"),
+            quote_status=row["quote_status"],
             current_monthly=calculation["proposed_monthly_rent"],
             original_monthly=calculation["standard_monthly_rent"],
             adjusted_monthly=calculation["proposed_monthly_rent"],
             reasons=[trigger["description"] for trigger in record["triggers"]],
-            can_decide=True,
+            can_decide=row["quote_status"] == "PENDING_APPROVAL",
         )
         result.append(record)
     return result
 
 
-def save_quote_with_approval(database, quote, approval=None, previous_status=None):
+def _verify_quote_current(db, quote, *, check_inventory):
+    from ..contracts import ErrorCode, ServiceError
+    snapshot = quote.snapshot
+    if snapshot.valid_until and snapshot.valid_until < utc_now().date():
+        raise ServiceError(ErrorCode.VALIDATION_FAILED, "报价已超过有效期。")
+    row = db.execute(_PROPERTY_SELECT + _PROPERTY_KEY, (quote.property_id, quote.property_id)).fetchone()
+    if row is None or _property_record(row).status.value != "ACTIVE":
+        raise ServiceError(ErrorCode.STALE_MATCH_RESULT, "房源已停用、锁定、售出或不可用，请重新匹配。")
+    property = _property_record(row)
+    current = _pricing_record(db, row)
+    old_price = PropertyPricingProfile.model_validate(snapshot.pricing_snapshot["profile"])
+    if (property.version != snapshot.property_snapshot["version"]
+            or (current.version, current.rent_min_monthly, current.rent_max_monthly)
+            != (old_price.version, old_price.rent_min_monthly, old_price.rent_max_monthly)):
+        raise ServiceError(ErrorCode.STALE_MATCH_RESULT, "房源版本或现价已变化，请重新匹配。")
+    requirement = db.execute("SELECT MAX(version) FROM requirements WHERE inquiry_id=?",
+                             (quote.inquiry_id,)).fetchone()[0]
+    rules = db.execute("SELECT COALESCE(MAX(version),1) FROM leasing_rule_versions").fetchone()[0]
+    inventory = db.execute("SELECT value FROM system_meta WHERE key='inventory_version'").fetchone()[0]
+    if ((requirement, rules) != (snapshot.requirement_version, snapshot.pricing_rule_version)
+            or (check_inventory and inventory != snapshot.inventory_version)):
+        raise ServiceError(ErrorCode.STALE_MATCH_RESULT, "房源、需求或规则已更新，请重新匹配。")
+
+
+def save_quote_with_approval(database, quote, approval=None, previous_status=None, *,
+                             verify_current=False, supersedes=None):
+    from ..contracts import ErrorCode, QuoteStatus, ServiceError
     quotes = SQLiteQuoteRepository(database)
     approvals = SQLiteApprovalRepository(database)
     with _write(database) as db:
         if previous_status is not None:
             row = db.execute("SELECT status FROM quotes WHERE id=?", (quote.quote_id,)).fetchone()
             if row is None or row["status"] != previous_status:
-                raise ValueError("报价状态已变化，请刷新后重试")
-        else:
-            inventory = db.execute("SELECT value FROM system_meta WHERE key='inventory_version'").fetchone()[0]
-            version = db.execute("SELECT MAX(version) FROM requirements WHERE inquiry_id=?",
-                                 (quote.inquiry_id,)).fetchone()[0]
-            if (inventory, version) != (quote.snapshot.inventory_version, quote.snapshot.requirement_version):
-                from ..contracts import ErrorCode, ServiceError
-                raise ServiceError(ErrorCode.STALE_MATCH_RESULT, "房源或需求已更新，请重新匹配。")
+                raise ServiceError(ErrorCode.VALIDATION_FAILED, "报价状态已变化，请刷新后重试。")
+        if previous_status is None or verify_current:
+            _verify_quote_current(db, quote, check_inventory=previous_status is None)
+        if supersedes is not None:
+            changed = db.execute("UPDATE quotes SET status='VOID' WHERE id=? AND status=? AND status<>'VOID'",
+                                 (supersedes.quote_id, supersedes.status)).rowcount
+            if not changed:
+                raise ServiceError(ErrorCode.VALIDATION_FAILED, "原报价已更新，请刷新后重试。")
+            _audit(db, "SUPERSEDE_QUOTE", supersedes.quote_id, "local_operator", "Revision replaces quote",
+                   {"status": supersedes.status}, {"status": QuoteStatus.VOID, "replacement": quote.quote_id})
         quotes.save(quote, connection=db)
         if approval is not None:
             approvals.save(approval, connection=db)
     return quote
+
 
 
 def approval_for_quote(database, quote_id):
@@ -639,7 +678,9 @@ def quote_rows(database, customer=False):
     with closing(_connect(database)) as db:
         rows = db.execute("""
             SELECT id, code, status FROM quotes
-            WHERE (?=0 OR status IN ('APPROVED','ISSUED')) ORDER BY rowid DESC
+            WHERE (?=0 OR (status IN ('APPROVED','ISSUED') AND EXISTS (
+                SELECT 1 FROM approvals a WHERE a.quote_id=quotes.id AND a.status='APPROVED')))
+            ORDER BY rowid DESC
         """, (int(customer),)).fetchall()
     return [{"quote_id": row["id"], "property_code": row["code"], "status": row["status"]} for row in rows]
 
@@ -660,3 +701,353 @@ def list_imported_inquiries(database):
             "SELECT id, raw_text FROM inquiries WHERE batch_id IS NOT NULL ORDER BY source_row"
         ).fetchall()
     return {row["id"]: row["raw_text"] for row in rows}
+
+def create_customer_inquiry(database, customer, inquiry_id, source, raw_text):
+    with _write(database) as db:
+        existing = db.execute("SELECT 1 FROM customers WHERE id=?", (customer.customer_id,)).fetchone()
+        if existing is None:
+            _save_customer(db, customer.customer_id, customer.company_name, None, customer.model_dump(mode="json"))
+        _add_inquiry(db, inquiry_id, source, raw_text, customer_id=customer.customer_id, customer_only=True)
+        db.execute("INSERT INTO crm_extractions VALUES (?,?,?,?)", (inquiry_id, "RECEIVED", None, utc_now().isoformat()))
+        return _inquiry_record(db.execute(_INQUIRY_SELECT + " WHERE i.id=?", (inquiry_id,)).fetchone())
+
+
+def complete_crm_extraction(database, inquiry_id, status, error_message):
+    with _write(database) as db:
+        db.execute("UPDATE inquiries SET status=? WHERE id=?", (status, inquiry_id))
+        db.execute("UPDATE crm_extractions SET status=?, error_message=?, updated_at=? WHERE inquiry_id=?",
+                   (status, error_message, utc_now().isoformat(), inquiry_id))
+
+
+def get_customer(database, customer_id):
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT details FROM customers WHERE id=?", (customer_id,)).fetchone()
+        return CustomerRecord.model_validate_json(row["details"]) if row else None
+
+
+def customer_rows(database):
+    with closing(_connect(database)) as db:
+        rows = db.execute("""
+            SELECT c.details, i.id AS inquiry_id, COALESCE(e.status, i.status) AS status, i.duplicate_of,
+                   (SELECT payload FROM requirements WHERE inquiry_id=i.id ORDER BY version DESC LIMIT 1) AS requirement,
+                   (SELECT status FROM match_runs WHERE inquiry_id=i.id ORDER BY rowid DESC LIMIT 1) AS match_status
+            FROM customers c
+            LEFT JOIN inquiries i ON i.id=(SELECT id FROM inquiries WHERE customer_id=c.id ORDER BY (duplicate_of IS NULL) DESC, rowid DESC LIMIT 1)
+            LEFT JOIN crm_extractions e ON e.inquiry_id=i.id
+            ORDER BY c.rowid DESC
+        """).fetchall()
+    return [{"customer": json.loads(row["details"]), "inquiry_id": row["inquiry_id"],
+             "extraction_status": row["status"], "match_status": row["match_status"],
+             "duplicate_of": row["duplicate_of"],
+             "requirement": json.loads(row["requirement"]) if row["requirement"] else None} for row in rows]
+
+
+def customer_history(database, customer_id):
+    with closing(_connect(database)) as db:
+        inquiries = [_inquiry_record(row).model_dump(mode="json") for row in db.execute(
+            _INQUIRY_SELECT + " WHERE i.customer_id=? ORDER BY i.rowid DESC", (customer_id,))]
+        extracts = {row["inquiry_id"]: dict(row) for row in db.execute("""
+            SELECT e.inquiry_id, e.status, e.error_message FROM crm_extractions e
+            JOIN inquiries i ON i.id=e.inquiry_id WHERE i.customer_id=?
+        """, (customer_id,))}
+        for inquiry in inquiries:
+            extract = extracts.get(inquiry["inquiry_id"], {})
+            inquiry["extraction_status"] = extract.get("status", inquiry["status"])
+            inquiry["extraction_error"] = extract.get("error_message")
+        matches = [dict(row) for row in db.execute("""
+            SELECT r.id AS run_id, r.inquiry_id, r.status, m.created_at, COALESCE(v.rule_version, 1) AS rule_version,
+                   (SELECT COUNT(*) FROM match_candidates WHERE run_id=r.id) AS candidates
+            FROM match_runs r JOIN inquiries i ON i.id=r.inquiry_id
+            LEFT JOIN match_metadata m ON m.id=r.id
+            LEFT JOIN match_rule_versions v ON v.run_id=r.id WHERE i.customer_id=? ORDER BY r.rowid DESC
+        """, (customer_id,))]
+        quotes = [dict(row) for row in db.execute("""
+            SELECT q.id AS quote_id, q.inquiry_id, q.code AS property_code, q.status,
+                   json_extract(q.snapshot, '$.pricing.proposed_monthly_rent') AS monthly_rent,
+                   json_extract(q.snapshot, '$.created_at') AS created_at
+            FROM quotes q JOIN inquiries i ON i.id=q.inquiry_id WHERE i.customer_id=? ORDER BY q.rowid DESC
+        """, (customer_id,))]
+    return {"inquiries": inquiries, "matches": matches, "quotes": quotes}
+
+def _rule_default(database):
+    from ..contracts import LeasingRuleVersion
+    pricing, benefits = _load_d01_rules(database)
+    if pricing is None:
+        raise ValueError("D01 rules must be imported first")
+    return LeasingRuleVersion(
+        rule_version=1, pricing=pricing, benefits=benefits,
+        strategy="根据候选房源的实际条件比较优势、限制和产业适配。仅从正式目录推荐权益，租金和审批以 Python 规则为准。",
+        budget_up=1000, budget_down=1000,
+    )
+
+
+def active_leasing_rules(database):
+    from ..contracts import LeasingRuleVersion
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT payload FROM leasing_rule_versions ORDER BY version DESC LIMIT 1").fetchone()
+    if row:
+        return LeasingRuleVersion.model_validate_json(row["payload"])
+    initial = _rule_default(database)
+    with _write(database) as db:
+        db.execute("INSERT OR IGNORE INTO leasing_rule_versions VALUES (?,?)", (1, initial.model_dump_json()))
+        row = db.execute("SELECT payload FROM leasing_rule_versions ORDER BY version DESC LIMIT 1").fetchone()
+        return LeasingRuleVersion.model_validate_json(row["payload"])
+
+
+def publish_leasing_rules(database, expected_version, *, changes=None):
+    from ..contracts import ErrorCode, LeasingRuleVersion, ServiceError
+    with _write(database) as db:
+        rows = db.execute("SELECT payload FROM leasing_rule_versions ORDER BY version DESC LIMIT 2").fetchall()
+        current = LeasingRuleVersion.model_validate_json(rows[0]["payload"])
+        if current.rule_version != expected_version:
+            raise ServiceError(ErrorCode.VALIDATION_FAILED, "规则已更新，请刷新页面后重试。")
+        if changes is None and len(rows) < 2:
+            raise ServiceError(ErrorCode.VALIDATION_FAILED, "没有上一版本可恢复。")
+        source = LeasingRuleVersion.model_validate_json(rows[1]["payload"]) if changes is None else current
+        version = current.rule_version + 1
+        data = source.model_dump()
+        data.update(changes or {}, rule_version=version, updated_at=utc_now())
+        data["pricing"]["version"] = version
+        published = LeasingRuleVersion.model_validate(data)
+        db.execute("INSERT INTO leasing_rule_versions VALUES (?,?)", (version, published.model_dump_json()))
+        return published
+
+
+def save_match_explanation(database, run_id, explanation, message):
+    with _write(database) as db:
+        db.execute("INSERT INTO match_explanations VALUES (?,?,?)",
+                   (run_id, explanation.model_dump_json() if explanation else None, message))
+
+
+def load_match_explanation(database, run_id):
+    from ..contracts import RecommendationExplanation
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT payload, message FROM match_explanations WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        return None, None
+    return (RecommendationExplanation.model_validate_json(row["payload"]) if row["payload"] else None,
+            row["message"])
+
+
+def set_pending_requirements(database, inquiry_id, requirement_version):
+    with _write(database) as db:
+        db.execute("""UPDATE inquiries SET status='NEEDS_CONFIRMATION' WHERE id=? AND
+                   (SELECT MAX(version) FROM requirements WHERE inquiry_id=?)=?""",
+                   (inquiry_id, inquiry_id, requirement_version))
+
+
+def link_sample_to_customer(database, inquiry_id):
+    """Attach the imported inquiry without changing its ID or duplicating history."""
+    with _write(database) as db:
+        sample = db.execute(
+            "SELECT id, customer_id, status, duplicate_of FROM inquiries WHERE id=? AND batch_id IS NOT NULL",
+            (inquiry_id,),
+        ).fetchone()
+        if sample is None:
+            return None
+        original = db.execute("SELECT id, customer_id, status FROM inquiries WHERE id=?",
+                              (sample["duplicate_of"] or inquiry_id,)).fetchone()
+        customer_id = original["customer_id"] or sample["customer_id"] or f'd01:{original["id"]}'
+        customer = CustomerRecord(customer_id=customer_id, display_name=f'D01 样本 · {original["id"]}')
+        db.execute("INSERT OR IGNORE INTO customers VALUES (?,?,?,?)",
+                   (customer_id, None, None, customer.model_dump_json()))
+        for row in (original, sample) if original["id"] != inquiry_id else (sample,):
+            db.execute("UPDATE inquiries SET customer_id=? WHERE id=? AND customer_id IS NULL",
+                       (customer_id, row["id"]))
+            db.execute("INSERT OR IGNORE INTO crm_extractions VALUES (?,?,?,?)",
+                       (row["id"], extraction_status_for_sample(row["status"]), None, utc_now().isoformat()))
+        return _inquiry_record(db.execute(_INQUIRY_SELECT + " WHERE i.id=?", (inquiry_id,)).fetchone())
+
+
+def extraction_status_for_sample(status):
+    return "READY" if status == "EXTRACTED" else status
+
+
+def analyzed_unlinked_samples(database):
+    with closing(_connect(database)) as db:
+        return [row[0] for row in db.execute("""
+            SELECT i.id FROM inquiries i
+            WHERE i.batch_id IS NOT NULL AND i.customer_id IS NULL
+              AND EXISTS (SELECT 1 FROM requirements r WHERE r.inquiry_id=i.id)
+            ORDER BY i.source_row
+        """)]
+
+
+def latest_quote_status(database, inquiry_id):
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT status FROM quotes WHERE inquiry_id=? ORDER BY rowid DESC LIMIT 1",
+                         (inquiry_id,)).fetchone()
+        return row["status"] if row else None
+
+def save_advisor_decision(database, run_id, request, decision, model, error):
+    with _write(database) as db:
+        db.execute("INSERT INTO advisor_decisions VALUES (?,?,?,?,?)",
+                   (run_id, request.model_dump_json(), decision.model_dump_json() if decision else None, model, error))
+
+
+def load_advisor_decision(database, run_id):
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT response, error FROM advisor_decisions WHERE run_id=?", (run_id,)).fetchone()
+    return dict(row) if row else None
+
+def load_quote_review(database, quote_id):
+    with closing(_connect(database)) as db:
+        row = db.execute("SELECT status, explanation FROM quote_reviews WHERE quote_id=?", (quote_id,)).fetchone()
+        report = db.execute("SELECT payload FROM quote_review_reports WHERE quote_id=?",(quote_id,)).fetchone()
+    return {**dict(row),"report":json.loads(report["payload"]) if report else None} if row else None
+
+
+def save_quote_review(database, quote_id, status, explanation, report=None):
+    with _write(database) as db:
+        db.execute("INSERT INTO quote_reviews VALUES (?,?,?) ON CONFLICT(quote_id) DO UPDATE SET status=excluded.status,explanation=excluded.explanation", (quote_id, status, explanation))
+        if report is not None:
+            db.execute("INSERT INTO quote_review_reports VALUES (?,?) ON CONFLICT(quote_id) DO UPDATE SET payload=excluded.payload",(quote_id,_json(report)))
+    return load_quote_review(database, quote_id)
+
+
+# Explicit demo reset; inventory, official samples and rule history remain intact.
+def reset_customer_demo_data(database, backup_path):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+    Path(backup_path).parent.mkdir(parents=True, exist_ok=True)
+    with closing(_connect(database)) as source, closing(sqlite3.connect(backup_path)) as backup:
+        source.backup(backup)
+    with _write(database) as db:
+        counts = {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                  for table in ("customers", "quotes", "match_runs")}
+        db.execute("DELETE FROM audit_logs WHERE entity_id IN (SELECT id FROM customers UNION SELECT id FROM inquiries UNION SELECT id FROM quotes UNION SELECT id FROM approvals UNION SELECT id FROM match_runs)")
+        for table in ("intake_duplicate_reviews", "quote_customer_responses", "quote_exception_approvals", "quote_review_reports", "quote_reviews", "approvals", "quote_lifecycle", "quotes", "advisor_decisions",
+                      "match_explanations", "match_rule_versions", "match_candidates", "match_metadata",
+                      "match_runs", "crm_extractions", "requirements"):
+            db.execute(f"DELETE FROM {table}")
+        db.execute("DELETE FROM inquiry_metadata WHERE id IN (SELECT id FROM inquiries WHERE batch_id IS NULL)")
+        db.execute("UPDATE inquiries SET customer_id=NULL")
+        db.execute("UPDATE inquiries SET duplicate_of=NULL WHERE batch_id IS NULL")
+        db.execute("DELETE FROM inquiries WHERE batch_id IS NULL")
+        db.execute("UPDATE inquiries SET status=CASE WHEN duplicate_of IS NULL THEN 'RECEIVED' ELSE 'DUPLICATE' END")
+        db.execute("DELETE FROM customers")
+        return counts
+
+
+def clone_database(source_path, destination_path):
+    import sqlite3
+    from contextlib import closing
+    with closing(_connect(source_path)) as source, closing(sqlite3.connect(destination_path)) as target:
+        source.backup(target)
+
+
+def save_customer_quote_response(database,quote_id,decision,payload):
+    with _write(database) as db:
+        row=db.execute("SELECT status FROM quotes WHERE id=?",(quote_id,)).fetchone()
+        if row is None or row["status"]!="DRAFT":
+            raise ValueError("Only a current draft accepts customer feedback")
+        db.execute("INSERT INTO quote_customer_responses(quote_id,decision,payload,created_at) VALUES (?,?,?,?)",
+                   (quote_id,decision,_json(payload),utc_now().isoformat()))
+
+
+def customer_quote_response(database,quote_id):
+    with closing(_connect(database)) as db:
+        row=db.execute("SELECT decision,payload,created_at FROM quote_customer_responses WHERE quote_id=? ORDER BY id DESC LIMIT 1",(quote_id,)).fetchone()
+    return {"decision":row["decision"],"details":json.loads(row["payload"]),"created_at":row["created_at"]} if row else None
+
+
+def quote_exception_approval(database,quote_id):
+    with closing(_connect(database)) as db:
+        row=db.execute("SELECT status,payload FROM quote_exception_approvals WHERE quote_id=?",(quote_id,)).fetchone()
+    return {"status":row["status"],**json.loads(row["payload"])} if row else None
+
+
+def ensure_quote_exception(database,quote_id):
+    with _write(database) as db:
+        db.execute("INSERT OR IGNORE INTO quote_exception_approvals VALUES (?,?,?)",(quote_id,"PENDING",_json({"decision_by":None,"comment":None})))
+
+
+def decide_quote_exception(database,quote,approved,actor,comment):
+    from ..contracts import ErrorCode,ServiceError
+    with _write(database) as db:
+        row=db.execute("SELECT status FROM quote_exception_approvals WHERE quote_id=?",(quote.quote_id,)).fetchone()
+        state=db.execute("SELECT status FROM quotes WHERE id=?",(quote.quote_id,)).fetchone()
+        if row is None or row["status"]!="PENDING" or state["status"]!="PENDING_APPROVAL":
+            raise ServiceError(ErrorCode.VALIDATION_FAILED,"当前没有待处理的越权审批。")
+        _verify_quote_current(db,quote,check_inventory=False)
+        status="APPROVED" if approved else "REJECTED"
+        db.execute("UPDATE quote_exception_approvals SET status=?,payload=? WHERE quote_id=?",(status,
+            _json({"decision_by":actor,"comment":comment,"decision_at":utc_now().isoformat()}),quote.quote_id))
+        if not approved:
+            db.execute("UPDATE quotes SET status='REJECTED' WHERE id=?",(quote.quote_id,))
+        _audit(db,"QUOTE_EXCEPTION_DECISION",quote.quote_id,actor,comment or status,None,{"status":status})
+    return quote_exception_approval(database,quote.quote_id)
+
+
+def intake_customer_candidates(database):
+    # Imported test rows alone are not CRM customers. Compare actual saved customer touchpoints.
+    with closing(_connect(database)) as db:
+        rows=db.execute("""SELECT c.id AS customer_id,c.details,i.id AS inquiry_id,i.raw_text,
+            (SELECT payload FROM requirements r WHERE r.inquiry_id=i.id ORDER BY version DESC LIMIT 1) AS requirement
+            FROM customers c JOIN inquiries i ON i.customer_id=c.id
+            WHERE i.duplicate_of IS NULL ORDER BY i.rowid DESC""").fetchall()
+    return [{"customer_id":r["customer_id"],"inquiry_id":r["inquiry_id"],"customer":json.loads(r["details"]),
+             "raw_text":r["raw_text"],"requirement":json.loads(r["requirement"]) if r["requirement"] else {}} for r in rows]
+
+
+def save_intake_review(database,review_id,payload,status="PENDING"):
+    with _write(database) as db:
+        db.execute("INSERT INTO intake_duplicate_reviews VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at WHERE intake_duplicate_reviews.status='PENDING'",
+            (review_id,status,_json(payload),utc_now().isoformat(),utc_now().isoformat()))
+
+
+def load_intake_review(database,review_id):
+    with closing(_connect(database)) as db:
+        row=db.execute("SELECT status,payload FROM intake_duplicate_reviews WHERE id=?",(review_id,)).fetchone()
+    return {**json.loads(row["payload"]),"review_id":review_id,"review_status":row["status"]} if row else None
+
+
+def resolve_intake_review(database,command):
+    from .. import contracts as c
+    with _write(database) as db:
+        row=db.execute("SELECT status,payload FROM intake_duplicate_reviews WHERE id=?",(command.review_id,)).fetchone()
+        if row is None:raise c.ServiceError(c.ErrorCode.RECORD_NOT_FOUND,"待确认录入记录不存在。")
+        payload=json.loads(row["payload"])
+        if row["status"]=="RESOLVED":return payload["receipt"]
+        if not payload.get("analysis_complete"):raise c.ServiceError(c.ErrorCode.VALIDATION_FAILED,"需求分析尚未完成，请稍后再确认。")
+        duplicate=None
+        if command.decision=="SAME":
+            candidate=next((x for x in payload["candidates"] if x["customer_id"]==command.customer_id),None)
+            if candidate is None:raise c.ServiceError(c.ErrorCode.VALIDATION_FAILED,"请选择查重清单中的已有客户。")
+            target=db.execute("SELECT id,customer_id FROM inquiries WHERE id=?",(candidate["inquiry_id"],)).fetchone()
+            if target is None or target["customer_id"]!=command.customer_id:raise c.ServiceError(c.ErrorCode.VALIDATION_FAILED,"客户档案已变化，请重新查重。")
+            customer_id=command.customer_id;duplicate=target["id"]
+        else:
+            customer=c.CustomerRecord.model_validate(payload["customer"])
+            customer_id=customer.customer_id
+            # Human explicitly chose separate: never auto-merge even when identity or raw text matches.
+            _save_customer(db,customer_id,customer.company_name,None,customer.model_dump(mode="json"))
+        inquiry_id=payload["inquiry_id"]
+        _add_inquiry(db,inquiry_id,payload["source_channel"],payload["raw_text"],customer_id=customer_id,customer_only=True)
+        status=payload["extraction_status"]
+        if duplicate:
+            status="DUPLICATE"
+            db.execute("UPDATE inquiries SET duplicate_of=?,status='DUPLICATE' WHERE id=?",(duplicate,inquiry_id))
+        elif payload.get("profile"):
+            _save_requirement(db,inquiry_id,payload["profile"],status)
+        if not payload.get("profile") and not duplicate:db.execute("UPDATE inquiries SET status=? WHERE id=?",(status,inquiry_id))
+        db.execute("INSERT INTO crm_extractions VALUES (?,?,?,?)",(inquiry_id,status,payload.get("extraction_error"),utc_now().isoformat()))
+        receipt={"customer_id":customer_id,"inquiry_id":inquiry_id,"status":status,"duplicate_of":duplicate,"review_id":command.review_id}
+        payload["receipt"]=receipt;payload["human_decision"]=command.model_dump(mode="json")
+        db.execute("UPDATE intake_duplicate_reviews SET status='RESOLVED',payload=?,updated_at=? WHERE id=?",(_json(payload),utc_now().isoformat(),command.review_id))
+        _audit(db,"RESOLVE_INTAKE_DUPLICATE",inquiry_id,"local_operator",command.decision,None,{"customer_id":customer_id,"review_id":command.review_id})
+        return receipt
+
+
+def pending_intake_reviews(database):
+    with closing(_connect(database)) as db:
+        rows=db.execute("SELECT id,payload FROM intake_duplicate_reviews WHERE status='PENDING' ORDER BY created_at DESC").fetchall()
+    return [{"review_id":row["id"],"company_name":payload["customer"].get("company_name"),"source_channel":payload["source_channel"]}
+            for row in rows if (payload:=json.loads(row["payload"])).get("analysis_complete")]
+
+
+def intake_extraction_for_inquiry(database,inquiry_id):
+    with closing(_connect(database)) as db:
+        row=db.execute("SELECT payload FROM intake_duplicate_reviews WHERE json_extract(payload,'$.inquiry_id')=? AND status='RESOLVED' LIMIT 1",(inquiry_id,)).fetchone()
+    return json.loads(row["payload"]) if row else None

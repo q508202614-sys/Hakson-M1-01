@@ -97,3 +97,45 @@ CREATE TABLE IF NOT EXISTS match_metadata (
 );
 CREATE INDEX IF NOT EXISTS match_candidates_property ON match_candidates(code,run_id);
 
+
+CREATE TABLE IF NOT EXISTS crm_extractions (
+ inquiry_id TEXT PRIMARY KEY REFERENCES inquiries(id),
+ status TEXT NOT NULL CHECK(status IN ('RECEIVED','READY','NEEDS_CONFIRMATION','DUPLICATE','ERROR')),
+ error_message TEXT,
+ updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leasing_rule_versions (
+ version INTEGER PRIMARY KEY CHECK(version>=1), payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS match_rule_versions (
+ run_id TEXT PRIMARY KEY REFERENCES match_runs(id), rule_version INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS match_explanations (
+ run_id TEXT PRIMARY KEY REFERENCES match_runs(id), payload TEXT, message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS advisor_decisions (
+ run_id TEXT PRIMARY KEY REFERENCES match_runs(id),
+ request TEXT NOT NULL, response TEXT, model TEXT, error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS quote_reviews (
+ quote_id TEXT PRIMARY KEY REFERENCES quotes(id), status TEXT NOT NULL, explanation TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quote_review_reports (quote_id TEXT PRIMARY KEY REFERENCES quotes(id), payload TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS quote_customer_responses (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, quote_id TEXT NOT NULL REFERENCES quotes(id),
+ decision TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quote_exception_approvals (
+ quote_id TEXT PRIMARY KEY REFERENCES quotes(id), status TEXT NOT NULL, payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intake_duplicate_reviews (
+ id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);

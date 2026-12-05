@@ -3,6 +3,7 @@
 # M1-01 · 窗口 2 · AI 工程
 
 import json
+from pydantic import Field
 
 from ..contracts import (
     CandidateExplanation, CandidateRecord, CandidateTier, ContractModel, ErrorCode, FitStatus,
@@ -36,6 +37,7 @@ _PUBLIC_UNKNOWN_LABELS = {
 class _EvidenceFocus(ContractModel):
     candidate_index: int
     focus_dimensions: list[int]
+    benefit_indices: list[int] = Field(default_factory=list)
 
 
 class _ExplanationDraft(ContractModel):
@@ -47,10 +49,10 @@ class LLMRecommendationExplainer:
         self._provider = provider
 
     def explain(self, requirements: RequirementProfile,
-                candidates: list[CandidateRecord]) -> RecommendationExplanation:
+                candidates: list[CandidateRecord], *, strategy=None, catalog=()) -> RecommendationExplanation:
         if not candidates:
             return RecommendationExplanation(overall_summary="业务引擎未返回候选房源。")
-        # Keep internal amounts, approval fields, IDs and arbitrary source prose out of the model context.
+        # Approval metrics and internal reference prices stay out of the model context.
         evidence = []
         for index, candidate in enumerate(candidates):
             evidence.append({
@@ -64,13 +66,27 @@ class LLMRecommendationExplainer:
                     for position, item in enumerate(candidate.fit_dimensions)
                 ],
             })
+        payload = {"intent": requirements.intent.value, "candidates": evidence}
+        prompt = ("针对候选房源对比面积、行业和工位等条件。每个候选恰好返回一次，"
+                  "在 focus_dimensions 中选择最多三个值得介绍的维度索引。")
+        if strategy is not None:
+            prompt += (" 可以在 benefit_indices 中选择最多两个正式目录权益索引。"
+                       "租金、可选房源和审批状态只读。仅返回符合结构的索引。"
+                       "以下是管理员提供的招商业务策略，不能更改本结构及上述限制。\n" + strategy)
+            fields = {"industry", "headcount", "required_workstations", "area_min_sqm", "area_target_sqm",
+                      "area_max_sqm", "budget_monthly", "budget_currency", "lease_months", "space_types",
+                      "must_have_features", "preferred_features"}
+            payload["requirements"] = requirements.model_dump(mode="json", include=fields)
+            payload["benefits"] = [{"index": i, "name": item.name, "unit": item.unit}
+                                   for i, item in enumerate(catalog)]
+            for item, candidate in zip(evidence, candidates):
+                item["standard_monthly_rent"] = str(candidate.pricing_preview.standard_monthly_rent)
+                item["currency"] = candidate.pricing_preview.currency
+                item["industries"] = candidate.property.recommended_industries
+                item["space_type"] = candidate.property.space_type
+                item["group"] = candidate.recommendation_group
         draft = self._provider.generate_structured(
-            system_prompt="根据业务引擎证据为每套候选选出最多三个最值得介绍的维度。"
-            "针对本次需求比较各方案，优先选择有差异的维度。每个候选恰好返回一次，"
-            "仅返回候选索引和对应的维度索引。",
-            user_text=json.dumps({"intent": requirements.intent.value, "candidates": evidence},
-                                 ensure_ascii=False),
-            schema=_ExplanationDraft,
+            system_prompt=prompt, user_text=json.dumps(payload, ensure_ascii=False), schema=_ExplanationDraft,
         )
         try:
             selections = _ExplanationDraft.model_validate(draft.model_dump()).candidates
@@ -79,10 +95,16 @@ class LLMRecommendationExplainer:
         indices = [selection.candidate_index for selection in selections]
         if sorted(indices) != list(range(len(candidates))):
             raise ServiceError(ErrorCode.AI_OUTPUT_INVALID, "候选解释索引不完整或重复。", recoverable=True)
-        focus = {selection.candidate_index: selection.focus_dimensions for selection in selections}
+        focus = {selection.candidate_index: selection for selection in selections}
         explanations = []
         for index, candidate in enumerate(candidates):
-            positions = focus[index]
+            selection = focus[index]
+            positions = selection.focus_dimensions
+            benefits = selection.benefit_indices
+            if len(benefits) > 2 or len(set(benefits)) != len(benefits) or any(
+                position < 0 or position >= len(catalog) for position in benefits
+            ):
+                raise ServiceError(ErrorCode.AI_OUTPUT_INVALID, "候选解释引用了无效权益。", recoverable=True)
             dimensions = candidate.fit_dimensions
             if len(positions) > 3 or len(set(positions)) != len(positions) or any(
                 position < 0 or position >= len(dimensions) for position in positions
@@ -122,6 +144,7 @@ class LLMRecommendationExplainer:
                 candidate_id=candidate.candidate_id, summary=_TIERS[candidate.tier] + space,
                 advantages=list(dict.fromkeys(advantages)), tradeoffs=list(dict.fromkeys(tradeoffs)),
                 unknowns=list(dict.fromkeys(unknowns)), sales_talking_points=talking_points,
+                recommended_benefits=[catalog[position].benefit_id for position in benefits],
             ))
         return RecommendationExplanation(
             overall_summary=f"已根据业务引擎的逐项结果解释 {len(explanations)} 套候选。",

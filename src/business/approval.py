@@ -8,7 +8,10 @@ def evaluate(pricing: c.PricingCalculation, rules: c.PricingRuleSet,
     rent = pricing.proposed_monthly_rent
     rate = pricing.effective_discount_rate
     count = sum(item.free for item in benefits)
+    annual_base = pricing.base_rent_monthly * 12
     checks = [
+        (rules.key_account_annual_threshold is not None and annual_base >= rules.key_account_annual_threshold,
+         C.KEY_ACCOUNT, "大客户：基准年租金达到门槛，必须人工处理及审批", False, annual_base),
         (pricing.lease_discount_rate is None, C.DISCOUNT_RULE_NOT_FOUND, "租期没有明确折扣档", True, pricing.lease_months),
         (rent is not None and rent < pricing.rent_min_monthly, C.BELOW_REFERENCE_MIN, "月租低于参考下限", True, rent),
         (rate is not None and rate < rules.minimum_effective_discount_before_approval,
@@ -41,3 +44,10 @@ def decide(quote: c.QuoteRecord, approval: c.ApprovalRecord,
                                               "decision_by": command.decision_by, "decision_at": c.utc_now(),
                                               "comment": command.comment}),
     )
+
+
+def exception_triggers(quote):
+    """Ordinary unconfigured-authority requests still require final human authorization."""
+    if quote.snapshot.pricing_rules_snapshot.get("customer_response_required"):
+        return [item for item in quote.pricing.approval_triggers if item.code!=c.ApprovalTriggerCode.AUTHORITY_NOT_CONFIGURED]
+    return quote.pricing.approval_triggers

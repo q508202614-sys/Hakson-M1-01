@@ -48,12 +48,12 @@ class ExtractorTests(unittest.TestCase):
             "preferred_features": ["环境更好"],
         }, quotes, ambiguities=["200平左右"])
         result = LLMInquiryExtractor(provider).extract("，".join(quotes.values()), "L01")
-        self.assertEqual(result.status, ExtractionStatus.NEEDS_CLARIFICATION)
+        self.assertEqual(result.status, ExtractionStatus.SUCCESS)
         self.assertEqual(result.profile.budget_monthly, 20000)
         self.assertEqual(result.profile.lease_months, 24)
         self.assertIsNone(result.profile.required_workstations)
         self.assertEqual(len(result.profile.field_evidence), len(quotes))
-        self.assertTrue(result.clarifying_questions)
+        self.assertLessEqual(len(result.clarifying_questions), 1)
 
     def test_unsupported_numeric_value_is_dropped(self):
         provider = extraction({"budget_monthly": 20000, "area_target_sqm": 200, "lease_months": 24},
@@ -80,7 +80,7 @@ class ExtractorTests(unittest.TestCase):
         result = LLMInquiryExtractor(extraction(
             {"intent": "POLICY_QUESTION"}, {"intent": raw}
         )).extract(raw, "L08")
-        self.assertEqual(result.profile.intent, "POLICY_QUESTION")
+        self.assertEqual(result.profile.intent, "POLICY_ONLY")
         self.assertIsNone(result.profile.budget_monthly)
 
 
@@ -160,7 +160,7 @@ def test_monthly_budget_with_numeric_thousand():
     from src.ai.extractor import _has_numeric_support
 
     assert _has_numeric_support("budget_monthly", Decimal("5000"), "预算一个月 5 千左右")
-    assert not _has_numeric_support("budget_monthly", Decimal("30000"), "预算 3 万")
+    assert _has_numeric_support("budget_monthly", Decimal("30000"), "预算 3 万")
 
 def test_evidence_recovers_literal_spacing():
     from src.ai.extractor import _source_quote
@@ -182,3 +182,60 @@ def test_retries_invalid_evidence_with_correction():
     assert result.profile.headcount == 20
     assert provider.generate_structured.call_count == 2
     assert "上一次响应未通过验证" in provider.generate_structured.call_args.kwargs["system_prompt"]
+
+def test_descriptive_ambiguity_keeps_verified_requirements():
+    provider = extraction({"headcount": 8}, {"headcount": "8 人"},
+                          questions=["请确认面积。"], ambiguities=["面积未说明，需补充"])
+    result = LLMInquiryExtractor(provider).extract("团队有 8 人", "crm")
+    assert result.profile.headcount == 8
+    assert result.status == ExtractionStatus.NEEDS_CLARIFICATION
+    assert len(result.clarifying_questions) == 1
+
+def test_inferred_colloquial_range_with_source_evidence():
+    provider = FakeProvider({
+        "values": {"intent": "LEASING", "area_min_sqm": 50, "area_max_sqm": 70},
+        "evidence": [
+            {"field_name": "intent", "quoted_text": "想找五六十平左右", "confidence": 1.0},
+            {"field_name": "area_min_sqm", "quoted_text": "五六十平左右", "confidence": 0.9, "inferred": True},
+            {"field_name": "area_max_sqm", "quoted_text": "五六十平左右", "confidence": 0.9, "inferred": True},
+        ],
+        "questions": [], "ambiguities": [],
+        "inferred_ranges": [{"field": "area_sqm", "lower": 50, "upper": 70,
+                              "source_text": "五六十平左右", "reasoning": "依据项目口语范围约定"}],
+        "semantic_segments": [{"topic": "面积", "source_text": "五六十平左右",
+                                "interpretation": "约50至70平方米"}],
+    })
+    result = LLMInquiryExtractor(provider).extract("想找五六十平左右", "range")
+    assert result.profile.area_min_sqm == 50 and result.profile.area_max_sqm == 70
+    assert "area_sqm" not in result.profile.missing_fields
+    assert len(result.profile.semantic_segments) == 1
+
+
+@patch("src.ai.llm_client.time.sleep")
+@patch("src.ai.llm_client.urlopen")
+def test_provider_retries_incomplete_http_response(urlopen, sleep):
+    from http.client import IncompleteRead
+    urlopen.side_effect = [IncompleteRead(b"", 100), response('{"answer": 2}')]
+    provider = OpenAICompatibleProvider(api_key="test", model_name="test", base_url="https://example.invalid")
+    assert provider.generate_structured(system_prompt="test", user_text="test", schema=_Response).answer == 2
+    assert urlopen.call_count == 2
+
+
+def test_unqualified_rmb_budget_kept_but_annual_not_misread():
+    from decimal import Decimal
+    from src.ai.extractor import _has_numeric_support
+    for text in ("预算三万", "预算 3 万", "预算30000", "月租不超过三万元"):
+        assert _has_numeric_support("budget_monthly", Decimal("30000"), text)
+        result = LLMInquiryExtractor(extraction({"budget_monthly":30000}, {"budget_monthly":text})).extract(text, "budget")
+        assert result.profile.budget_monthly == 30000
+        assert result.profile.budget_currency == "CNY"
+    for text in ("年预算三万", "预算每年3万元", "预算三万/年"):
+        assert not _has_numeric_support("budget_monthly", Decimal("30000"), text)
+
+
+def test_default_cny_does_not_require_invented_source_evidence():
+    provider = extraction({"budget_monthly":30000,"budget_currency":"CNY"}, {"budget_monthly":"预算三万"})
+    result = LLMInquiryExtractor(provider).extract("预算三万", "default-cny")
+    assert result.profile.budget_monthly == 30000
+    assert result.profile.budget_currency == "CNY"
+    assert all(x.field_name != "budget_currency" for x in result.profile.field_evidence)

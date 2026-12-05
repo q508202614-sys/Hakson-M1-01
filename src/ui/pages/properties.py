@@ -2,6 +2,7 @@ import json
 
 import streamlit as st
 
+from src.contracts import PropertyStatus
 from src.ui.gateway import call, notice, saved
 
 BASIC = {
@@ -38,6 +39,9 @@ def render(service):
         for index, (field, label) in enumerate((BASIC | PRICE).items()):
             value = editable.get(field, "")
             fields[field] = columns[index % 2].text_input(label, "" if value is None else str(value))
+        statuses = list(PropertyStatus)
+        fields["status"] = st.selectbox("房源状态", statuses,
+                                       index=statuses.index(PropertyStatus(editable.get("status", "ACTIVE"))))
         configs = {
             field: st.text_area(f"{label}（JSON）", json.dumps(editable.get(field, {} if field == "features" else None), ensure_ascii=False, indent=2))
             for field, label in CONFIG.items()

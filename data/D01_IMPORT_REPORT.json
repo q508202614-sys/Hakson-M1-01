@@ -1,0 +1,84 @@
+{
+  "file": "official_D01.xlsx",
+  "sha256": "099d147631b24614179bd5654a4bce9ccce38e3bb974bdfb9fa5a28ed8eecd41",
+  "data_classification": "脱敏模拟数据",
+  "sheets": {
+    "Sheet1": {
+      "rows": 35,
+      "columns": 7
+    }
+  },
+  "task_card_expected_property_count": 12,
+  "workbook_actual_property_count": 8,
+  "count_mismatch": true,
+  "inquiries": 8,
+  "rules": 6,
+  "benefits": 4,
+  "duplicates": {
+    "L03": "L01"
+  },
+  "checklist_row": 35,
+  "already_imported": false,
+  "headers": [
+    [
+      "房源编号",
+      "楼宇位置",
+      "面积 (㎡)",
+      "规划工位",
+      "空间类型",
+      "月租参考区间 (元/月)",
+      "推荐产业定位"
+    ],
+    [
+      "线索编号",
+      "来源渠道",
+      "客户咨询原文（需求短文本）",
+      "数据标注与考点提示"
+    ],
+    [
+      "规则维度",
+      "规则内容与计算标准",
+      "AI 判定逻辑与风控要求"
+    ]
+  ],
+  "unmapped": [
+    "客户身份",
+    "结构化需求",
+    "交通距离",
+    "停车位",
+    "会议室位置",
+    "装修状况",
+    "可租日期",
+    "自主调价授权"
+  ],
+  "source_rows": {
+    "properties": [
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13
+    ],
+    "inquiries": [
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24
+    ],
+    "rules": [
+      28,
+      29,
+      30,
+      31,
+      32,
+      33
+    ]
+  }
+}

@@ -3,6 +3,7 @@
 # M1-01 · 窗口 2 · AI 工程
 
 import json
+from http.client import HTTPException
 import math
 import os
 import time
@@ -32,13 +33,13 @@ class OpenAICompatibleProvider:
         self._enable_thinking = enable_thinking
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, model_name=None):
         thinking = os.getenv("LLM_ENABLE_THINKING", "").strip().lower()
         if thinking not in {"", "true", "false"}:
             raise ValueError("LLM_ENABLE_THINKING must be true or false")
         return cls(
             api_key=os.getenv("LLM_API_KEY") or os.getenv("M1_AI_API_KEY", ""),
-            model_name=os.getenv("LLM_MODEL") or os.getenv("M1_AI_MODEL", ""),
+            model_name=model_name or os.getenv("LLM_MODEL") or os.getenv("M1_AI_MODEL", ""),
             base_url=os.getenv("LLM_BASE_URL") or os.getenv("M1_AI_BASE_URL", "https://api.openai.com/v1"),
             timeout=float(os.getenv("LLM_TIMEOUT") or os.getenv("M1_AI_TIMEOUT", "30")),
             max_attempts=int(os.getenv("M1_AI_MAX_ATTEMPTS", "3")),
@@ -51,7 +52,7 @@ class OpenAICompatibleProvider:
         body = {
             "model": self.model_name,
             "response_format": {"type": "json_object"},
-            "max_tokens": 2048,
+            "max_tokens": 8192,
             "temperature": 0,
             "messages": [
                 {"role": "system", "content": system_prompt + "\n仅返回符合此 JSON Schema 的对象：\n"
@@ -80,7 +81,7 @@ class OpenAICompatibleProvider:
                 exc.close()
                 if not retryable:
                     raise ServiceError(code, f"模型接口拒绝请求（HTTP {exc.code}）。") from None
-            except (URLError, TimeoutError, OSError):
+            except (URLError, TimeoutError, OSError, HTTPException):
                 pass
             except ValidationError as exc:
                 code = ErrorCode.AI_OUTPUT_INVALID

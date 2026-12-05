@@ -5,8 +5,9 @@ from collections.abc import Callable
 from uuid import uuid4
 
 from .. import contracts as c
+from ..requirement_policy import POLICY_INTENTS, quote_blockers
 from .matcher import missing_fields, refresh_status, run_matching
-from .pricing import discount_rule, price, validate_benefits
+from .pricing import discount_rule, money, price, validate_benefits
 
 
 def process_inquiry(
@@ -56,8 +57,7 @@ def process_inquiry(
         result.status = W.ERROR
         result.errors.append(c.ErrorCode.AI_OUTPUT_INVALID.value)
         return result
-    result.messages.extend(extracted.clarifying_questions)
-    if req is not None and req.intent == c.InquiryIntent.POLICY_QUESTION:
+    if req is not None and req.intent in POLICY_INTENTS:
         result.status = W.POLICY_RESPONSE
         result.messages.append("可咨询园区扶持目录。申请资格和可用权益由园区确认。")
         return result
@@ -66,17 +66,17 @@ def process_inquiry(
         return result
     version, inventory, rules = load_inventory()
     missing = missing_fields(req, rules)
-    needs_confirmation = bool(missing) or extracted.status != c.ExtractionStatus.SUCCESS
+    needs_confirmation = bool(missing)
     if needs_confirmation:
         result.messages.extend(f"待确认：{field}" for field in missing)
     if command.run_matching:
         run = run_matching(c.RunMatchingCommand(inquiry_id=inquiry.inquiry_id,
-                           budget_flex_amount=command.budget_flex_amount), req, inventory, rules, version)
+                           budget_flex_amount=command.budget_flex_amount), req, inventory, rules, version, suppress_prices=needs_confirmation)
         if needs_confirmation:
             for candidate in run.candidates:
                 candidate.can_create_quote = False
         result.match_run = matches.save(run)
-        if explainer is not None and run.candidates:
+        if explainer is not None and not needs_confirmation and run.candidates:
             try:
                 explanation = explainer.explain(req.model_copy(deep=True), [
                     item.model_copy(deep=True) for item in run.candidates
@@ -102,21 +102,27 @@ def create_quote(
     exclusive_groups: tuple[frozenset[str], ...] = (),
 ) -> tuple[c.QuoteRecord, c.ApprovalRecord | None]:
     if (refresh_status(run, inventory_version).status != c.MatchRunStatus.CURRENT
-            or run.requirement_version != requirement.requirement_version):
+            or run.requirement_version != requirement.requirement_version
+            or run.rule_version != rules.version):
         raise c.ServiceError(c.ErrorCode.STALE_MATCH_RESULT, "请重新运行匹配")
     candidate = next((item for item in run.candidates if item.candidate_id == command.candidate_id), None)
     if (command.inquiry_id != run.inquiry_id or requirement.inquiry_id != run.inquiry_id
             or candidate is None or not candidate.can_create_quote
             or candidate.tier == c.CandidateTier.NOT_FEASIBLE
-            or missing_fields(requirement, rules) or requirement.intent != c.InquiryIntent.LEASING
+            or missing_fields(requirement, rules) or quote_blockers(requirement)
             or command.lease_months != requirement.lease_months):
         raise c.ServiceError(c.ErrorCode.VALIDATION_FAILED, "请先确认需求及可报价候选")
     benefits, benefit_snapshots = validate_benefits(
         catalog, command.selected_benefits, candidate.property, requirement,
         per_workstation_ids=per_workstation_ids, exclusive_groups=exclusive_groups,
     )
+    proposed = command.proposed_monthly_rent
+    if command.effective_discount_rate is not None:
+        profile = candidate.pricing_profile
+        base = profile.base_rent_override or (profile.rent_min_monthly + profile.rent_max_monthly) / 2
+        proposed = money(base * command.effective_discount_rate)
     pricing = price(candidate.pricing_profile, rules, requirement, months=command.lease_months,
-                    flex=run.budget_flex_amount, proposed=command.proposed_monthly_rent,
+                    flex=run.budget_flex_amount, proposed=proposed,
                     benefits=tuple(benefits), special_terms=tuple(command.special_terms))
     rule = discount_rule(rules, command.lease_months)
     snapshot = c.QuoteSnapshot(
@@ -125,7 +131,8 @@ def create_quote(
             "profile": candidate.pricing_profile.model_dump(mode="json"),
             "calculation": pricing.model_dump(mode="json"),
             "applied_lease_discount": rule.model_dump(mode="json") if rule else None,
-            "requested_monthly_rent": str(command.proposed_monthly_rent) if command.proposed_monthly_rent is not None else None,
+            "requested_monthly_rent": str(proposed) if proposed is not None else None,
+            "requested_effective_discount_rate":str(command.effective_discount_rate) if command.effective_discount_rate is not None else None,
             "adjustment_reason": command.adjustment_reason, "special_terms": list(command.special_terms),
         },
         pricing_rules_snapshot=rules.model_dump(mode="json"),
@@ -133,6 +140,9 @@ def create_quote(
         benefits_snapshot=benefit_snapshots, inventory_version=inventory_version,
         pricing_rule_version=rules.version, requirement_version=requirement.requirement_version,
     )
+    if len([item for item in benefits if item.free]) + len(command.custom_benefits) > rules.max_free_benefit_items_without_approval:
+        pricing.approval_triggers.append(c.ApprovalTrigger(code=c.ApprovalTriggerCode.FREE_BENEFITS_OVER_3,
+            description="含自定义权益的免费权益超过3项", official_rule=True))
     required = bool(pricing.approval_triggers)
     quote = c.QuoteRecord(
         quote_id=uuid4().hex, inquiry_id=run.inquiry_id, property_id=candidate.property.property_id,
@@ -154,12 +164,17 @@ def issue_quote(quote: c.QuoteRecord) -> tuple[c.QuoteRecord, c.CustomerQuoteVie
         "status": c.QuoteStatus.ISSUED, "issued_at": quote.issued_at or c.utc_now(),
     })
     prop = quote.snapshot.property_snapshot
+    from .quotation import public_calculation_lines
     view = c.CustomerQuoteView(
+        calculation_details=public_calculation_lines(quote,validate_public=True),
+        quote_number=quote.snapshot.quote_number,
         quote_id=quote.quote_id, property_code=prop["property_code"], building_location=prop["building_location"],
         area_sqm=prop["area_sqm"], workstations=prop["workstations"], space_type=prop["space_type"],
         lease_months=quote.pricing.lease_months, approved_monthly_rent=quote.pricing.proposed_monthly_rent,
         annual_rent=quote.pricing.annual_rent, total_contract_rent=quote.pricing.total_contract_rent,
-        selected_benefits=[item.model_copy(deep=True, update={"note": None}) for item in quote.selected_benefits],
-        issued_at=issued.issued_at,
+        selected_benefits=[item.model_copy(deep=True, update={"note": None}) for item in quote.selected_benefits]
+            + [c.SelectedBenefit(benefit_id=text, free=True) for text in quote.snapshot.custom_benefits],
+        issued_at=issued.issued_at, valid_until=quote.snapshot.valid_until,
+        company_name=(quote.snapshot.customer or {}).get("company_name"),
     )
     return issued, view
