@@ -9,7 +9,9 @@ def render(service):
     version = overview["version"]
     st.badge(f"生效版本 v{version}")
     st.caption(f'更新时间：{overview["updated_at"]}')
-    password = st.text_input("管理员密码", type="password", key="rule_admin_password")
+    hint=call(service,"rule_password_hint") if hasattr(service,"rule_password_hint") else None
+    if hint:st.caption("公网演示管理员密码："+hint)
+    password = st.text_input("管理员密码", type="password", key="rule_admin_password",placeholder="演示密码："+hint if hint else "请输入管理员密码")
     if st.button("解锁规则"):
         st.session_state.rule_admin_unlocked = call(service, "authenticate_rule_admin", password)
         if not st.session_state.rule_admin_unlocked:

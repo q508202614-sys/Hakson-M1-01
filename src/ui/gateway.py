@@ -12,12 +12,19 @@ class UIError(Exception):
 
 
 def load_service():
-    if "leasing_service" in st.session_state:
-        return st.session_state.leasing_service
     try:
         st.secrets.to_dict()
     except FileNotFoundError:
         pass
+    from pathlib import Path
+    from src.application.demo_configuration import configure_public_demo,PUBLIC_DEMO_GENERATION
+    public_demo=configure_public_demo(Path(__file__).resolve().parents[2])
+    cached=st.session_state.get("leasing_service")
+    if public_demo and cached is not None and getattr(cached,"public_demo_generation",None)!=PUBLIC_DEMO_GENERATION:
+        # Drop old deployment/session objects once; do not reuse old inquiry IDs in a fresh demo DB.
+        for key in list(st.session_state):
+            if key not in {"leasing_page","workbench_section","quote_section"}:del st.session_state[key]
+    if "leasing_service" in st.session_state:return st.session_state.leasing_service
     path = os.getenv("M1_UI_SERVICE_FACTORY", "src.application.service:create_service")
     module, separator, name = path.partition(":")
     if not separator or not module or not name:

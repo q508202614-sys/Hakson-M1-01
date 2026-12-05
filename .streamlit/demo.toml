@@ -1,0 +1,5 @@
+# Public competition demo only; this is an intentionally visible demo passcode.
+# Disable this section before production use. API keys remain in Streamlit Secrets.
+[public_demo]
+enabled = true
+password = "123456"

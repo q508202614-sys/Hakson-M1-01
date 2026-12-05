@@ -64,11 +64,11 @@ try:
         if st.sidebar.button("重新上锁", help="锁定客户管理及房源管理，再次查看需输入管理员密码。"):
             st.session_state.pop("management_access_granted", None)
             st.rerun()
-    if page in {"客户管理", "房源管理"}:
-        require_management_access(service)
+    from src.ui.demo_reset import render_demo_reset
+    render_demo_reset(service)
     if getattr(service, "demo_directory", None) is not None:
         st.sidebar.caption("临时演示：不写入正式客户库。")
-        if st.sidebar.button("返回正式数据", help="关闭本次临时演示，重新读取正式SQLite。"):
+        if not (hasattr(service,"is_public_demo") and service.is_public_demo()) and st.sidebar.button("返回正式数据", help="关闭本次临时演示，重新读取正式SQLite。"):
             st.session_state.clear()
             st.rerun()
     with st.sidebar.expander("演示工具"):
@@ -79,14 +79,6 @@ try:
             st.session_state.clear()
             st.session_state.leasing_service = demo
             st.rerun()
-        confirmed = st.checkbox("确认清空当前库的客户及关联业务记录（先自动备份）")
-        if st.button("重置客户与AI数据", disabled=not confirmed, help="同时清除客户、询盘、匹配、报价、审批及AI缓存；操作前自动备份SQLite。"):
-            service.reset_demo_customers(confirmed=True)
-            st.cache_data.clear()
-            for state_key in list(st.session_state):
-                if state_key != "leasing_service":
-                    del st.session_state[state_key]
-            st.rerun()
         if st.button("清除演示缓存"):
             service.clear_demo_cache()
             st.cache_data.clear()
@@ -94,6 +86,8 @@ try:
                 if state_key not in {"leasing_service", "leasing_page"}:
                     del st.session_state[state_key]
             st.rerun()
+    if page in {"客户管理", "房源管理"}:
+        require_management_access(service)
     pages[page](service)
     quotes.show_pending_approval_alert()
     from src.ui.intake_review import render_pending_intake

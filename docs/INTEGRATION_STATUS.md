@@ -246,3 +246,11 @@ AI返回需求相似度、公司身份判断(LIKELY_SAME/UNCERTAIN/DIFFERENT)、
 
 ## 2026-12-05 GitHub与Streamlit发布准备
 最终全量150 passed, 2 subtests passed，compileall通过。Streamlit固定为本次验证的1.68.0，packages.txt保留Linux中文PDF字体依赖。发布包含完整主程序、模块、测试、规范和原始集成资料；发布前扫描未发现实际API Key或GitHub Token。运行时.env、Streamlit secrets、本地SQLite客户数据和导出报价单不纳入Git。准备同步origin/main，由现有Streamlit绑定自动部署；用户要求公网页面最终由本人验收，本轮不执行浏览器验收。
+
+
+## 2026-12-05 公网比赛演示口令与数据重置
+按用户明确要求，.streamlit/demo.toml配置公开演示口令123456。在部署目录无本地.env且该配置启用时，将客户/房源管理、规则设置、演示重置统一使用该口令并显示演示提示；仅覆盖这些演示门禁，不更改任何LLM/API Secrets。本地.env存在时保持本地口令不变。生产使用须关闭public_demo.enabled并配置正式鉴权，公开演示口令不是生产凭据。
+公网Demo强制每访客会话独立临时SQLite；发布代次标记使旧缓存服务与陈旧询盘ID在首次更新后失效一次，之后同一会话正常保留客户历史。旧服务器共享业务库不再作为新访客演示库，不将D01样本自身的导入重复标记当CRM客户。
+侧栏增加默认展开的演示重置入口，在管理页未解锁时也可看到。须正确管理员密码及显式确认后才能调用Application Service重置；重置前自动备份，删除客户、询盘、提取、待查重、匹配、AI报告、报价与审批，保留8套房源、规则版本及8条官方样本。同步清会话选择/旧PDF/AI内存缓存，回到招商工作台。清缓存与清库明确区分。
+
+验证：全量155 passed, 2 subtests passed，另1项新重置UI测试暴露网关不接受confirmed关键字，已改为位置参数；修复后演示配置、完整重置与页面权限专项15 passed。包括旧云密码覆盖、LLM Key不变、本地.env优先、错密码/未确认不清库、真实报价匹配数据清理与备份、房源规则保留、重置后首个L01不再查重及锁定页面可重置。compileall通过。本轮不读取/改写真实云端Secrets、不清理真实客户数据；通过仓库演示配置落实用户要求，准备推送origin/main触发既有Streamlit构建。公网最后由用户验收。

@@ -36,6 +36,8 @@ class PersistingExtractor:
 class LeasingService:
     def __init__(self, database, provider=None, *, crm_provider=None):
         self.database = database
+        from .demo_configuration import PUBLIC_DEMO_GENERATION
+        self.public_demo_generation=PUBLIC_DEMO_GENERATION if os.getenv("M1_PUBLIC_DEMO_AUTH")=="true" else None
         self.inquiries = data.SQLiteInquiryRepository(database)
         self.properties = data.SQLitePropertyRepository(database)
         self.matches = data.SQLiteMatchRepository(database)
@@ -81,6 +83,17 @@ class LeasingService:
         counts = data.reset_customer_demo_data(self.database, backup)
         self.clear_demo_cache()
         return {"counts": counts, "backup_created": True}
+
+    def reset_demo_with_password(self,password,confirmed=False):
+        if not (self.authenticate_management_access(password) or self.authenticate_rule_admin(password)):
+            raise c.ServiceError(c.ErrorCode.PERMISSION_DENIED,"管理员密码错误，未清空任何数据。")
+        return self.reset_demo_customers(confirmed=confirmed)
+
+    def is_public_demo(self):
+        return bool(self.public_demo_generation)
+
+    def rule_password_hint(self):
+        return os.getenv("ADMIN_PASSWORD") if self.is_public_demo() else None
 
     def customer_quote_destination(self, customer_id, inquiry_id):
         detail = self.get_customer_details(customer_id)
@@ -1094,6 +1107,8 @@ class LeasingService:
 def create_service():
     root = Path(__file__).resolve().parents[2]
     load_dotenv(root / ".env")
+    from .demo_configuration import configure_public_demo
+    configure_public_demo(root)
     demo = os.getenv("M1_DEMO_MODE", "").lower() in {"1", "true"}
     demo_directory = TemporaryDirectory(prefix="m1-leasing-demo-") if demo else None
     database = Path(demo_directory.name) / "app.db" if demo_directory else root / "data" / "app.db"
