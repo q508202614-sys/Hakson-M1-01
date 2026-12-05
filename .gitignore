@@ -1,0 +1,15 @@
+.env
+siliconflow-api-key-*.txt
+~$*.xlsx
+.venv/
+__pycache__/
+.pytest_cache/
+data/*.db*
+exports/
+
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.db
+*.db-wal
+*.db-shm
